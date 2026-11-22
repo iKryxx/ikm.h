@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <dirent.h>
 
 typedef struct {
     const char **items;
@@ -30,6 +31,9 @@ typedef struct {
     size_t count;
     size_t capacity;
 } ikm_sb;
+
+typedef ikm_cmd ikm_file_paths;
+typedef ikm_cmd ikm_strings;
 
 #ifndef ikm_assert
 #define ikm_assert assert
@@ -102,8 +106,21 @@ typedef struct {
 
 
 #define ikm_da_free(da) ikm_free((da)->items)
+#define ikm_da_free_deep(da)                                                   \
+  do {                                                                         \
+    while ((da)->count--) {                                                    \
+      ikm_free((void *)(da)->items[(da)->count]);                              \
+    }                                                                          \
+    ikm_da_free((da));                                                         \
+} while (0)
 #define ikm_da_push ikm_da_append
 #define ikm_da_pop(da) (da)->items[ikm_assert((da)->count > 0), --(da)->count]
+#define ikm_da_remove_unordered(da, i)                                         \
+  do {                                                                         \
+    size_t j = (i);                                                            \
+    ikm_assert(j < (da)->count);                                               \
+    (da)->items[j] = (da)->items[--(da)->count];                               \
+} while (0)
 
 #define ikm_sb_append(sb, cstr) ikm_da_append_many(sb, cstr, strlen((cstr)))
 #define ikm_sb_append_null(sb) ikm_da_append(sb, 0)
@@ -133,9 +150,31 @@ IKMDEF void ikm__go_rebuild_urself(char **argv, const char *source_path);
   }                                                                            \
   int ikm__main_impl(int argc_name, char **argv_name)
 
+// Appends the names of all entries in `path` (except "." and "..") to `out`.
+// Each name is heap allocated; free them with ikm_free when done.
+// Returns false if the directory could not be opened.
+IKMDEF bool ikm_read_entire_dir(const char *path, ikm_file_paths *out);
+
+// Removes (and frees) every path from `out` that does not pass `filter`.
+// Filters are applied in order and the last one whose pattern matches decides.
+// A leading '-' excludes, a leading '+' (or no sign) includes. '*' is a wildcard.
+// Returns `out`.
+IKMDEF ikm_file_paths *ikm__file_paths_filter(ikm_file_paths *out, const ikm_strings *filter);
+
+// Usage: ikm_file_paths_filter(&paths, "+*.c", "-ikm.c", "+*.h");
+#define ikm_file_paths_filter(out, ...)                                        \
+  ikm__file_paths_filter((out),                                                \
+                         &(ikm_strings){                                       \
+                             .items = (const char *[]){__VA_ARGS__},           \
+                             .count = sizeof((const char *[]){__VA_ARGS__}) /  \
+                                      sizeof(const char *),                    \
+                             .capacity = 0,                                    \
+})
+
 #endif // IKM_H
 
-#ifdef IKM_IMPLEMENTATION
+#if defined(IKM_IMPLEMENTATION) && !defined(IKM__IMPLEMENTATION_DONE)
+#define IKM__IMPLEMENTATION_DONE
 
 IKMDEF bool ikm_command_run(ikm_cmd *cmd) {
     ikm_assert(cmd->count != 0 && "Cannot run empty commands");
@@ -272,27 +311,107 @@ IKMDEF void ikm__go_rebuild_urself(char **argv, const char *source_path) {
     exit(1);
 }
 
+IKMDEF bool ikm_read_entire_dir(const char *path, ikm_file_paths *out) {
+    struct dirent *de;
+
+    DIR *dr = opendir(path);
+    if (dr == NULL)
+        return false;
+
+    while ((de = readdir(dr)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        size_t size = strlen(de->d_name) + 1; // include the null terminator
+        char *new = ikm_malloc(size);
+        ikm_assert(new != NULL && "OOM Error");
+        memcpy(new, de->d_name, size);
+        ikm_da_append(out, new);
+    }
+    closedir(dr);
+    return true;
+}
+
+static bool ikm__wildcard_match(const char *pattern, const char *str) {
+    const char *star = NULL; // last '*' seen in pattern
+    const char *resume = NULL; // str position to retry from after backtrack
+
+    while (*str) {
+        if (*pattern == '*') {
+            star = pattern++; // record star, first try matching zero chars
+            resume = str;
+        } else if (*pattern == *str) {
+            pattern++; // literal match, advance both (filter == "file.c")
+            str++;
+        } else if (star) {
+            pattern = star + 1; // backtrack: star swallows one more char
+            str = ++resume;
+        } else {
+            return false; // mismatch and nothing to backtrack to
+        }
+    }
+
+    while (*pattern == '*') // trailing stars match the empty remainder
+        pattern++;
+
+    return *pattern == '\0'; // match only if the pattern is fully consumed
+}
+
+// Filters are applied in order; the last filter whose pattern matches decides.
+// A leading '-' excludes, a leading '+' (or no sign) includes.
+static bool ikm__match_file(const char *path, const ikm_strings *filter) {
+    bool match = false;
+    for (size_t i = 0; i < filter->count; i++) {
+        const char *cur = filter->items[i];
+        // We check against '-' instead of '+' because '+' is implicit
+        bool include = *cur != '-';
+        if (*cur == '+' || *cur == '-')
+            cur++;
+        if (ikm__wildcard_match(cur, path))
+            match = include;
+    }
+    return match;
+}
+
+IKMDEF ikm_file_paths *ikm__file_paths_filter(ikm_file_paths *out, const ikm_strings *filter) {
+    // Walk backwards so removing an element never skips one we haven't checked yet
+    for (size_t i = out->count; i > 0; i--) {
+        const char *cur = out->items[i - 1];
+        if (!ikm__match_file(cur, filter)) {
+            ikm_free((char*)cur);
+            ikm_da_remove_unordered(out, i - 1);
+        }
+    }
+    return out;
+}
+
 #endif // IKM_IMPLEMENTATION
 
 #ifdef IKM_STRIP_PREFIXES
 
 typedef ikm_cmd Cmd;
 typedef ikm_sb Sb;
-#define LOG             IKM_LOG
-#define TODO            IKM_TODO
-#define da_reserve      ikm_da_reserve
-#define da_append       ikm_da_append
-#define da_append_many  ikm_da_append_many
-#define da_free         ikm_da_free
-#define da_push         ikm_da_push
-#define da_pop          ikm_da_pop
-#define sb_append       ikm_sb_append
-#define sb_append_null  ikm_sb_append_null
-#define sb_free         ikm_sb_free
-#define command_append  ikm_command_append
-#define command_render  ikm_command_render
-#define command_run     ikm_command_run
-#define needs_rebuild   ikm_needs_rebuild
-#define needs_rebuild1  ikm_needs_rebuild1
+typedef ikm_file_paths File_Paths;
+typedef ikm_strings Strings;
+#define LOG                 IKM_LOG
+#define TODO                IKM_TODO
+#define BUILD               IKM_BUILD
+#define da_reserve          ikm_da_reserve
+#define da_append           ikm_da_append
+#define da_append_many      ikm_da_append_many
+#define da_free             ikm_da_free
+#define da_free_deep        ikm_da_free_deep
+#define da_push             ikm_da_push
+#define da_pop              ikm_da_pop
+#define da_remove_unordered ikm_da_remove_unordered
+#define sb_append           ikm_sb_append
+#define sb_append_null      ikm_sb_append_null
+#define sb_free             ikm_sb_free
+#define command_append      ikm_command_append
+#define command_render      ikm_command_render
+#define command_run         ikm_command_run
+#define needs_rebuild       ikm_needs_rebuild
+#define needs_rebuild1      ikm_needs_rebuild1
+#define read_entire_dir     ikm_read_entire_dir
+#define file_paths_filter   ikm_file_paths_filter
 
 #endif // IKM_STRIP_PREFIXES
