@@ -2,7 +2,7 @@
 #define IKM_H
 
 #ifndef _POSIX_C_SOURCE
-#define _POSIC_C_SOURCE 200809L
+#define _POSIX_C_SOURCE 200809L
 #endif //_POSIX_C_SOURCE
 
 #include <stddef.h>
@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <errno.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 
 typedef struct {
     const char **items;
@@ -114,6 +115,24 @@ IKMDEF void ikm_command_render(ikm_cmd *cmd, ikm_sb *out);
 
 IKMDEF bool ikm_command_run(ikm_cmd *cmd);
 
+// Returns 1 if output_path is missing or older than any of the inputs,
+// 0 if it is up to date, and -1 on error (e.g. an input does not exist).
+IKMDEF int ikm_needs_rebuild(const char *output_path, const char **input_paths, size_t input_count);
+IKMDEF int ikm_needs_rebuild1(const char *output_path, const char *input_path);
+
+// If the running binary (argv[0]) is older than source_path or ikm.h,
+// recompile it and replace the current process with the new binary.
+// Exits the program if anything goes wrong. Returns only if no rebuild was needed.
+IKMDEF void ikm__go_rebuild_urself(char **argv, const char *source_path);
+
+#define IKM_BUILD(argc_name, argv_name)                                        \
+  int ikm__main_impl(int argc_name, char **argv_name);                         \
+  int main(int argc, char **argv) {                                            \
+    ikm__go_rebuild_urself(argv, __FILE__);                                    \
+    return ikm__main_impl(argc, argv);                                         \
+  }                                                                            \
+  int ikm__main_impl(int argc_name, char **argv_name)
+
 #endif // IKM_H
 
 #ifdef IKM_IMPLEMENTATION
@@ -183,6 +202,76 @@ IKMDEF void ikm_command_render(ikm_cmd *cmd, ikm_sb *out) {
     ikm_sb_append_null(out);
 }
 
+IKMDEF int ikm_needs_rebuild(const char *output_path, const char **input_paths, size_t input_count) {
+    struct stat st;
+    if (stat(output_path, &st) < 0) {
+        if (errno == ENOENT) return 1; // output does not exist yet
+        fprintf(stderr, "[ERROR] could not stat '%s': %s\n", output_path, strerror(errno));
+        return -1;
+    }
+    struct timespec output_time = st.st_mtim;
+
+    for (size_t i = 0; i < input_count; i++) {
+        if (stat(input_paths[i], &st) < 0) {
+            fprintf(stderr, "[ERROR] could not stat '%s': %s\n", input_paths[i], strerror(errno));
+            return -1;
+        }
+        if (st.st_mtim.tv_sec > output_time.tv_sec ||
+            (st.st_mtim.tv_sec == output_time.tv_sec &&
+             st.st_mtim.tv_nsec > output_time.tv_nsec)) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+IKMDEF int ikm_needs_rebuild1(const char *output_path, const char *input_path) {
+    return ikm_needs_rebuild(output_path, &input_path, 1);
+}
+
+IKMDEF void ikm__go_rebuild_urself(char **argv, const char *source_path) {
+    const char *binary_path = argv[0];
+    const char *inputs[] = { source_path, "ikm.h" };
+
+    int rebuild = ikm_needs_rebuild(binary_path, inputs, sizeof(inputs) / sizeof(inputs[0]));
+    if (rebuild < 0) exit(1);
+    if (rebuild == 0) return;
+
+    // Move the running binary out of the way instead of overwriting it.
+    ikm_sb old_path = {0};
+    ikm_sb_append(&old_path, binary_path);
+    ikm_sb_append(&old_path, ".old");
+    ikm_sb_append_null(&old_path);
+
+    if (rename(binary_path, old_path.items) < 0) {
+        fprintf(stderr, "[ERROR] could not rename '%s' to '%s': %s\n",
+                binary_path, old_path.items, strerror(errno));
+        exit(1);
+    }
+
+    ikm_cmd cmd = {0};
+    ikm_command_append(&cmd, "gcc", "-o", binary_path, source_path);
+    bool ok = ikm_command_run(&cmd);
+    ikm_da_free(&cmd);
+
+    if (!ok) {
+        // Restore the old binary so we never end up without one.
+        if (rename(old_path.items, binary_path) < 0) {
+            fprintf(stderr, "[ERROR] could not restore '%s' from '%s': %s\n",
+                    binary_path, old_path.items, strerror(errno));
+        }
+        ikm_sb_free(&old_path);
+        exit(1);
+    }
+    ikm_sb_free(&old_path);
+
+    // Replace this process with the freshly built binary, same arguments.
+    execv(binary_path, argv);
+    fprintf(stderr, "[ERROR] could not exec '%s': %s\n", binary_path, strerror(errno));
+    exit(1);
+}
+
 #endif // IKM_IMPLEMENTATION
 
 #ifdef IKM_STRIP_PREFIXES
@@ -203,5 +292,7 @@ typedef ikm_sb Sb;
 #define command_append  ikm_command_append
 #define command_render  ikm_command_render
 #define command_run     ikm_command_run
+#define needs_rebuild   ikm_needs_rebuild
+#define needs_rebuild1  ikm_needs_rebuild1
 
 #endif // IKM_STRIP_PREFIXES
