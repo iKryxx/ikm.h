@@ -87,11 +87,11 @@ typedef ikm_cmd ikm_strings;
 #define IKM_MEASURE(fn)                                                        \
     do {                                                                       \
         struct timespec ikm__start, ikm__end;                                  \
-        clock_gettime(CLOCK_MONOTONIC, &ikm__start);                                \
+        clock_gettime(CLOCK_MONOTONIC, &ikm__start);                           \
         fn;                                                                    \
-        clock_gettime(CLOCK_MONOTONIC, &ikm__end);                                  \
-        double ikm__elapsed = (ikm__end.tv_sec - ikm__start.tv_sec) * 1e9 +   \
-                              (ikm__end.tv_nsec - ikm__start.tv_nsec);      \
+        clock_gettime(CLOCK_MONOTONIC, &ikm__end);                             \
+        double ikm__elapsed = (ikm__end.tv_sec - ikm__start.tv_sec) * 1e9 +    \
+                              (ikm__end.tv_nsec - ikm__start.tv_nsec);         \
         IKM_LOGF("LOG", "%s took %fns", #fn, ikm__elapsed);                    \
 } while (0)
 
@@ -315,7 +315,7 @@ IKMDEF char *ikm_swap_ext(const char *in, const char *new_ext) {
     const char *dot = strrchr(in, '.');
     if (!dot) dot = in + strlen(in);
     size_t size = (size_t)(dot - in) + strlen(new_ext);
-    char *ret = ikm_malloc(size);
+    char *ret = ikm_calloc(1, size + 1);
 
     sprintf(ret, "%.*s%s", (int)(dot - in), in, new_ext);
     return ret;
@@ -332,7 +332,7 @@ IKMDEF bool ikm_read_entire_file(const char *path, ikm_sb *out) {
 
     while ((n = fread(buf, 1, sizeof(buf) - 1, f)) > 0) {
         buf[n] = '\0';
-        ikm_sb_append(out, buf);
+        ikm_da_append_many(out, buf, n);
     }
 
     if (ferror(f))
@@ -349,7 +349,7 @@ IKMDEF bool ikm_get_dependencies(const char *o_file, ikm_sb *sb, ikm_file_paths 
         ikm_free(d_file);
         return false;
     }
-    if (sb->items[sb->count] != '\0') ikm_sb_append_null(sb);
+    if (sb->count == '\0' || sb->items[sb->count - 1] != '\0') ikm_sb_append_null(sb);
 
     char *r = sb->items, *w = sb->items; // read/write cursors
     const char *tok = NULL;
@@ -392,6 +392,7 @@ IKMDEF const char *ikm_has_ext(const char *in, const char *ext) {
         return NULL;
 
     const char *in_ext = in + strlen(in) - strlen(ext);
+    ikm_assert(in_ext > in && "strlen(in) must be longer than strlen(ext)");
     return strcmp(in_ext, ext) == 0 ? in_ext : NULL;
 }
 
